@@ -15,7 +15,11 @@ use base::config::keys;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-const TIME_HEARTBEAT: Duration = Duration::from_secs(15);
+// SuporteMV: o RustDesk manda a cada 15 s (e a cada 3 s com conexão ativa).
+// O painel considera online até 3 min sem sinal; 90 s parado / 15 s com
+// conexão cabe nos planos gratuitos do site e do banco.
+const TIME_HEARTBEAT: Duration = Duration::from_secs(90);
+const TIME_HEARTBEAT_CONN: Duration = Duration::from_secs(15);
 const UPLOAD_SYSINFO_TIMEOUT: Duration = Duration::from_secs(120);
 const TIME_CONN: Duration = Duration::from_secs(3);
 
@@ -92,6 +96,7 @@ async fn start_hbbs_sync_async() {
     let mut last_sent: Option<Instant> = None;
     let mut info_uploaded = InfoUploaded::default();
     let mut sysinfo_ver = "".to_owned();
+    let mut saude = crate::suportemv::Saude::new();
     loop {
         tokio::select! {
             _ = interval.tick() => {
@@ -133,6 +138,15 @@ async fn start_hbbs_sync_async() {
                     v["version"] = json!(crate::VERSION);
                     v["id"] = json!(id);
                     v["uuid"] = json!(crate::encode64(hbb_common::get_uuid()));
+                    // SuporteMV: código do cliente, discos e placas de rede.
+                    // Fora do laço assíncrono: no Windows consulta o WMI.
+                    if let Ok(Value::Object(extras)) =
+                        tokio::task::spawn_blocking(crate::suportemv::extras_sysinfo).await
+                    {
+                        for (k, val) in extras {
+                            v[k.as_str()] = val;
+                        }
+                    }
                     let ab_name = Config::get_option(keys::OPTION_PRESET_ADDRESS_BOOK_NAME);
                     if !ab_name.is_empty() {
                         v[keys::OPTION_PRESET_ADDRESS_BOOK_NAME] = json!(ab_name);
@@ -229,7 +243,8 @@ async fn start_hbbs_sync_async() {
                         }
                     }
                 }
-                if conns.is_empty() && last_sent.map(|x| x.elapsed() < TIME_HEARTBEAT).unwrap_or(false) {
+                let espera = if conns.is_empty() { TIME_HEARTBEAT } else { TIME_HEARTBEAT_CONN };
+                if last_sent.map(|x| x.elapsed() < espera).unwrap_or(false) {
                     continue;
                 }
                 last_sent = Some(Instant::now());
@@ -242,6 +257,8 @@ async fn start_hbbs_sync_async() {
                 }
                 let modified_at = LocalConfig::get_option("strategy_timestamp").parse::<i64>().unwrap_or(0);
                 v["modified_at"] = json!(modified_at);
+                // SuporteMV: uso de CPU, RAM e disco para os gráficos do painel
+                v["saude"] = saude.leitura();
                 let response = crate::post_request(url.clone(), v.to_string(), "").await;
                 if let Err(err) = &response {
                     hbb_common::throttled_log!(API_LOG_INTERVAL, warn, "Heartbeat failed: {err:?}");
@@ -279,10 +296,12 @@ async fn start_hbbs_sync_async() {
 }
 
 fn heartbeat_url() -> String {
-    let url = crate::common::get_api_server(
-        Config::get_option("api-server"),
-        Config::get_option("custom-rendezvous-server"),
-    );
+    // SuporteMV: heartbeat e sysinfo vão para o painel no site (o resto que
+    // usa api-server, como auditoria e login de conta, continua como estava).
+    if Config::no_register_device() {
+        return "".to_owned();
+    }
+    let url = crate::suportemv::api_server();
     if url.is_empty() || crate::is_public(&url) {
         return "".to_owned();
     }

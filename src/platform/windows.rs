@@ -1740,6 +1740,10 @@ if exist \"{tmp_path}\\{app_name} Tray.lnk\" del /f /q \"{tmp_path}\\{app_name} 
         Config::set_option("custom-rendezvous-server".into(), lic.host);
         Config::set_option("api-server".into(), lic.api);
     }
+    // SuporteMV: código do cliente no nome do instalador (SuporteMV-cliente-XXXX.exe).
+    // Vai para a configuração do usuário, que o --import-config abaixo copia
+    // para o serviço.
+    crate::suportemv::guardar_cliente_do_exe();
 
     let tray_shortcuts = if config::is_outgoing_only() {
         "".to_owned()
