@@ -68,6 +68,11 @@ mod ui_session_interface;
 
 mod hbbs_http;
 
+// SuporteMV: dados extras para o painel da equipe (site MavenHub)
+#[cfg(not(target_os = "ios"))]
+#[allow(dead_code)]
+pub mod suportemv;
+
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 pub mod clipboard_file;
 
