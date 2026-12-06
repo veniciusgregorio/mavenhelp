@@ -4,8 +4,11 @@
 //! máquina (`/api/sysinfo`) no próprio site. Este módulo junta o que o RustDesk
 //! padrão não manda:
 //! - código do cliente, lido do nome do instalador (`SuporteMV-cliente-ABCD2345.exe`);
-//! - discos, placas de rede e IPv4 público (no sysinfo);
-//! - uso de CPU, RAM e disco (no heartbeat).
+//! - discos, placas de rede, programas instalados e IPv4 público (no sysinfo);
+//! - uso de CPU, RAM e disco (no heartbeat);
+//! - execução dos comandos do painel que chegam na resposta do heartbeat
+//!   (reiniciar, limpar temporários, mensagem na tela, receber arquivo), com o
+//!   resultado mandado em `/api/comando`.
 //!
 //! Contrato completo em `docs/painel-suportemv.md` do repositório do site.
 
@@ -130,6 +133,10 @@ pub fn extras_sysinfo() -> Value {
     if let Some(rede) = windows::placas_de_rede() {
         v["rede"] = rede;
     }
+    #[cfg(windows)]
+    if let Some(programas) = windows::programas_instalados() {
+        v["programas"] = programas;
+    }
     if let Some(ip) = ip_publico_v4() {
         v["ip_publico"] = json!(ip);
     }
@@ -173,6 +180,197 @@ fn ipv4_publico(texto: &str) -> Option<String> {
         return None;
     }
     Some(ip.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Comandos do painel
+// ---------------------------------------------------------------------------
+
+/// Argumento do executável que mostra a mensagem do painel na tela do usuário
+/// (processo à parte, aberto na sessão de quem está logado).
+pub const ARG_AVISO: &str = "--suportemv-aviso";
+
+struct Comando {
+    id: String,
+    tipo: String,
+    args: Value,
+}
+
+impl Comando {
+    fn de(v: &Value) -> Option<Self> {
+        Some(Self {
+            id: v.get("id")?.as_str()?.to_owned(),
+            tipo: v.get("tipo")?.as_str()?.to_owned(),
+            args: v.get("args").cloned().unwrap_or(Value::Null),
+        })
+    }
+}
+
+/// Recebe o campo `suportemv` da resposta do heartbeat e executa cada comando
+/// numa thread própria (podem demorar: download, limpeza). Cada um manda o
+/// resultado para `/api/comando` quando termina.
+pub fn executar_comandos(lista: Value) {
+    let Value::Array(itens) = lista else {
+        hbb_common::log::warn!("SuporteMV: comandos em formato inesperado");
+        return;
+    };
+    for c in itens.iter().filter_map(Comando::de) {
+        std::thread::spawn(move || {
+            hbb_common::log::info!("SuporteMV: comando {} ({})", c.tipo, c.id);
+            let (ok, saida) = executar(&c);
+            hbb_common::log::info!("SuporteMV: comando {} terminou: ok={ok} {saida}", c.id);
+            responder(&Config::get_id(), &c.id, ok, &saida, false);
+        });
+    }
+}
+
+fn executar(c: &Comando) -> (bool, String) {
+    let texto = |campo: &str| c.args.get(campo).and_then(|v| v.as_str()).unwrap_or_default().to_owned();
+    #[cfg(windows)]
+    {
+        match c.tipo.as_str() {
+            "reiniciar" => windows::reiniciar(),
+            "limpar_temp" => windows::limpar_temporarios(),
+            "mensagem" => windows::abrir_aviso(&c.id, &texto("titulo"), &texto("texto")),
+            "arquivo" => windows::receber_arquivo(
+                &texto("url"),
+                &texto("nome"),
+                &texto("destino"),
+                c.args.get("tamanho").and_then(|v| v.as_u64()).unwrap_or(0),
+            ),
+            outro => (false, format!("Comando \"{outro}\" não é suportado por esta versão do SuporteMV.")),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = texto;
+        (false, format!("O comando \"{}\" só funciona no Windows por enquanto.", c.tipo))
+    }
+}
+
+fn uuid_maquina() -> String {
+    use hbb_common::base64::{engine::general_purpose::STANDARD, Engine as _};
+    STANDARD.encode(hbb_common::get_uuid())
+}
+
+/// Manda o resultado de um comando ao painel. `confirmacao` = o usuário fechou
+/// a mensagem na tela (o servidor anota o horário).
+fn responder(id_maquina: &str, comando: &str, ok: bool, saida: &str, confirmacao: bool) {
+    let url = format!("{}/api/comando", api_server());
+    let corpo = json!({
+        "id": id_maquina,
+        "uuid": uuid_maquina(),
+        "comando": comando,
+        "ok": ok,
+        "saida": saida,
+        "confirmacao": confirmacao,
+    })
+    .to_string();
+    for tentativa in 0..3 {
+        let resp = crate::hbbs_http::create_http_client_with_url(&url)
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .body(corpo.clone())
+            .timeout(std::time::Duration::from_secs(20))
+            .send();
+        match resp {
+            Ok(r) if r.status().is_success() => return,
+            _ => std::thread::sleep(std::time::Duration::from_secs(5 * (tentativa + 1))),
+        }
+    }
+    hbb_common::log::warn!("SuporteMV: não consegui mandar o resultado do comando {comando}");
+}
+
+/// Processo aberto com `--suportemv-aviso <comando> <id da máquina> <texto>`:
+/// mostra a mensagem por cima de tudo e, quando o usuário clica em OK, avisa o
+/// painel.
+#[cfg(windows)]
+pub fn mostrar_aviso(args: &[String]) {
+    let (Some(comando), Some(id_maquina), Some(codificado)) = (args.first(), args.get(1), args.get(2)) else {
+        return;
+    };
+    let Some((titulo, texto)) = decodificar_aviso(codificado) else {
+        return;
+    };
+    windows::caixa_de_mensagem(&titulo, &texto);
+    responder(id_maquina, comando, true, "", true);
+}
+
+/// Título e texto vão juntos num só argumento, em base64 sem caracteres que
+/// precisem de aspas na linha de comando.
+fn codificar_aviso(titulo: &str, texto: &str) -> String {
+    use hbb_common::base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    URL_SAFE_NO_PAD.encode(json!({ "titulo": titulo, "texto": texto }).to_string())
+}
+
+fn decodificar_aviso(s: &str) -> Option<(String, String)> {
+    use hbb_common::base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    let v: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(s.trim()).ok()?).ok()?;
+    let texto = v.get("texto")?.as_str()?.trim().to_owned();
+    if texto.is_empty() {
+        return None;
+    }
+    let titulo = v
+        .get("titulo")
+        .and_then(|t| t.as_str())
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .unwrap_or("Suporte MavenHub")
+        .to_owned();
+    Some((titulo, texto))
+}
+
+/// Nome seguro para gravar no Windows: sem pasta, sem caracteres proibidos,
+/// sem nome reservado (CON, NUL...).
+fn nome_de_arquivo_seguro(nome: &str) -> String {
+    let base = nome.rsplit(['/', '\\']).next().unwrap_or(nome);
+    let limpo: String = base
+        .chars()
+        .map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { '_' } else { c })
+        .collect();
+    let limpo = limpo.trim().trim_end_matches(['.', ' ']).to_owned();
+    let raiz = limpo.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let reservado = ["CON", "PRN", "AUX", "NUL"].contains(&raiz.as_str())
+        || ((raiz.starts_with("COM") || raiz.starts_with("LPT"))
+            && raiz.len() == 4
+            && raiz.as_bytes()[3].is_ascii_digit());
+    if limpo.is_empty() || reservado {
+        format!("arquivo_{limpo}")
+    } else {
+        limpo.chars().take(200).collect()
+    }
+}
+
+/// `nome.ext` -> `nome (2).ext`, `nome (3).ext`... até achar um livre.
+fn caminho_livre(pasta: &std::path::Path, nome: &str) -> std::path::PathBuf {
+    let p = pasta.join(nome);
+    if !p.exists() {
+        return p;
+    }
+    let (raiz, ext) = match nome.rfind('.') {
+        Some(i) if i > 0 => (&nome[..i], &nome[i..]),
+        _ => (nome, ""),
+    };
+    (2..)
+        .map(|n| pasta.join(format!("{raiz} ({n}){ext}")))
+        .find(|p| !p.exists())
+        .unwrap()
+}
+
+/// 1536 -> "1,5 KB"
+fn tamanho_legivel(bytes: u64) -> String {
+    let unidades = ["bytes", "KB", "MB", "GB"];
+    let mut v = bytes as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i < unidades.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 {
+        format!("{bytes} bytes")
+    } else {
+        format!("{:.1} {}", v, unidades[i]).replace('.', ",")
+    }
 }
 
 /// Leitura de desempenho mandada no heartbeat. Guarda o `System` entre as
@@ -223,9 +421,10 @@ mod windows {
     use serde_json::Value;
     use std::{
         io::Read,
-        os::windows::process::CommandExt,
+        os::windows::{fs::MetadataExt, process::CommandExt},
+        path::{Path, PathBuf},
         process::{Command, Stdio},
-        time::{Duration, Instant},
+        time::{Duration, Instant, SystemTime},
     };
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -332,11 +531,285 @@ ConvertTo-Json -InputObject $r -Depth 4 -Compress
             }
         }
     }
+
+    // Programas da lista "Adicionar/remover programas": HKLM (64 e 32 bits) e
+    // os instalados só para um usuário (HKEY_USERS de quem tem perfil carregado).
+    // Sem componentes do sistema e sem atualizações do Windows.
+    const SCRIPT_PROGRAMAS: &str = r#"
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+$ErrorActionPreference = 'SilentlyContinue'
+$ProgressPreference = 'SilentlyContinue'
+$chaves = @(
+  'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+  'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
+)
+Get-ChildItem Registry::HKEY_USERS | Where-Object { $_.PSChildName -match '^S-1-5-21-[\d-]+$' } | ForEach-Object {
+  $chaves += "Registry::HKEY_USERS\$($_.PSChildName)\Software\Microsoft\Windows\CurrentVersion\Uninstall\*"
+}
+$vistos = @{}
+$r = @(foreach ($k in $chaves) {
+  Get-ItemProperty $k | Where-Object {
+    $_.DisplayName -and $_.SystemComponent -ne 1 -and -not $_.ParentKeyName -and $_.ReleaseType -notmatch 'Update|Hotfix'
+  } | ForEach-Object {
+    $nome = ([string]$_.DisplayName).Trim()
+    $versao = $(if ($_.DisplayVersion) { ([string]$_.DisplayVersion).Trim() } else { $null })
+    $chave = "$nome|$versao"
+    if (-not $vistos.ContainsKey($chave)) {
+      $vistos[$chave] = 1
+      $data = $null
+      if ([string]$_.InstallDate -match '^(\d{4})(\d{2})(\d{2})$') { $data = "$($Matches[1])-$($Matches[2])-$($Matches[3])" }
+      $tam = $null
+      if (($_.EstimatedSize -as [double]) -gt 0) { $tam = [math]::Round(($_.EstimatedSize -as [double]) / 1024, 1) }
+      [ordered]@{
+        nome = $nome
+        versao = $versao
+        editor = $(if ($_.Publisher) { ([string]$_.Publisher).Trim() } else { $null })
+        instalado_em = $data
+        tamanho_mb = $tam
+      }
+    }
+  }
+})
+$r = @($r | Sort-Object { $_.nome })
+ConvertTo-Json -InputObject $r -Depth 3 -Compress
+"#;
+
+    pub fn programas_instalados() -> Option<Value> {
+        let saida = rodar(SCRIPT_PROGRAMAS)?;
+        match serde_json::from_str::<Value>(saida.trim().trim_start_matches('\u{feff}')) {
+            Ok(v @ Value::Array(_)) => Some(v),
+            Ok(_) => None,
+            Err(e) => {
+                log::warn!("SuporteMV: programas em formato inesperado: {e}");
+                None
+            }
+        }
+    }
+
+    fn system32(exe: &str) -> String {
+        let raiz = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_owned());
+        format!("{raiz}\\System32\\{exe}")
+    }
+
+    /// Reinicia em 60 s com o aviso do próprio Windows na tela.
+    pub fn reiniciar() -> (bool, String) {
+        let st = Command::new(system32("shutdown.exe"))
+            .args([
+                "/r",
+                "/t",
+                "60",
+                "/d",
+                "p:4:1",
+                "/c",
+                "O suporte MavenHub vai reiniciar este computador em 1 minuto. Salve o que estiver aberto.",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+        match st {
+            Ok(s) if s.success() => (true, "Reinício agendado: o computador reinicia em 60 segundos.".to_owned()),
+            Ok(s) => (false, format!("O Windows recusou o reinício (código {:?}). Pode já haver um desligamento agendado.", s.code())),
+            Err(e) => (false, format!("Não consegui chamar o shutdown.exe: {e}")),
+        }
+    }
+
+    // ---- limpeza de temporários ----
+
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    /// Só apaga o que não foi mexido nas últimas 24 h (instaladores e
+    /// programas abertos costumam usar o Temp no momento).
+    const IDADE_MINIMA: Duration = Duration::from_secs(24 * 3600);
+
+    #[derive(Default)]
+    struct Limpeza {
+        bytes: u64,
+        arquivos: u64,
+        em_uso: u64,
+    }
+
+    fn pastas_temporarias() -> Vec<PathBuf> {
+        let mut pastas = Vec::new();
+        let raiz = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_owned());
+        pastas.push(PathBuf::from(format!("{raiz}\\Temp")));
+        let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_owned());
+        if let Ok(perfis) = std::fs::read_dir(format!("{drive}\\Users")) {
+            for p in perfis.flatten() {
+                let temp = p.path().join("AppData").join("Local").join("Temp");
+                if temp.is_dir() {
+                    pastas.push(temp);
+                }
+            }
+        }
+        pastas
+    }
+
+    fn limpar_pasta(pasta: &Path, limite: SystemTime, l: &mut Limpeza) {
+        let Ok(itens) = std::fs::read_dir(pasta) else { return };
+        for item in itens.flatten() {
+            let caminho = item.path();
+            let Ok(meta) = std::fs::symlink_metadata(&caminho) else { continue };
+            // nunca segue atalho de pasta (junction/symlink) para fora do Temp
+            if meta.file_type().is_symlink() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                continue;
+            }
+            if meta.is_dir() {
+                limpar_pasta(&caminho, limite, l);
+                let _ = std::fs::remove_dir(&caminho); // só sai se ficou vazia
+            } else if meta.modified().map(|m| m < limite).unwrap_or(false) {
+                match std::fs::remove_file(&caminho) {
+                    Ok(_) => {
+                        l.bytes += meta.len();
+                        l.arquivos += 1;
+                    }
+                    Err(_) => l.em_uso += 1,
+                }
+            }
+        }
+    }
+
+    pub fn limpar_temporarios() -> (bool, String) {
+        let limite = SystemTime::now() - IDADE_MINIMA;
+        let mut l = Limpeza::default();
+        let pastas = pastas_temporarias();
+        for p in &pastas {
+            limpar_pasta(p, limite, &mut l);
+        }
+        let mut msg = format!(
+            "Liberados {} ({} arquivos) em {} pastas temporárias.",
+            super::tamanho_legivel(l.bytes),
+            l.arquivos,
+            pastas.len()
+        );
+        if l.em_uso > 0 {
+            msg += &format!(" {} arquivos em uso ficaram.", l.em_uso);
+        }
+        (true, msg)
+    }
+
+    // ---- mensagem na tela ----
+
+    /// Abre o próprio executável com `--suportemv-aviso` na sessão de quem está
+    /// logado (o serviço roda em outra sessão e não aparece na tela).
+    pub fn abrir_aviso(comando: &str, titulo: &str, texto: &str) -> (bool, String) {
+        if texto.trim().is_empty() {
+            return (false, "Mensagem vazia.".to_owned());
+        }
+        let codificado = super::codificar_aviso(titulo, texto);
+        let id = hbb_common::config::Config::get_id();
+        match crate::platform::windows::run_as_user(vec![super::ARG_AVISO, comando, id.as_str(), codificado.as_str()]) {
+            Ok(_) => (true, "Mensagem exibida na tela.".to_owned()),
+            Err(e) => (false, format!("Não consegui abrir a mensagem na tela (ninguém logado?): {e}")),
+        }
+    }
+
+    pub fn caixa_de_mensagem(titulo: &str, texto: &str) {
+        use winapi::um::winuser::{
+            MessageBoxW, MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, MB_SYSTEMMODAL, MB_TOPMOST,
+        };
+        let largo = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+        let (t, m) = (largo(titulo), largo(texto));
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                m.as_ptr(),
+                t.as_ptr(),
+                MB_OK | MB_ICONINFORMATION | MB_TOPMOST | MB_SETFOREGROUND | MB_SYSTEMMODAL,
+            );
+        }
+    }
+
+    // ---- receber arquivo ----
+
+    fn pasta_destino(destino: &str) -> PathBuf {
+        let publico = std::env::var("PUBLIC").unwrap_or_else(|_| {
+            let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_owned());
+            format!("{drive}\\Users\\Public")
+        });
+        match destino {
+            "area_de_trabalho" => PathBuf::from(publico).join("Desktop"),
+            _ => PathBuf::from(publico).join("Downloads").join("SuporteMV"),
+        }
+    }
+
+    /// Baixa o arquivo do link assinado do painel e grava na Área de trabalho
+    /// pública ou em Downloads\SuporteMV. Só grava: nunca executa.
+    pub fn receber_arquivo(url: &str, nome: &str, destino: &str, tamanho: u64) -> (bool, String) {
+        if !url.starts_with("https://") {
+            return (false, "Link do arquivo inválido ou expirado.".to_owned());
+        }
+        let pasta = pasta_destino(destino);
+        if let Err(e) = std::fs::create_dir_all(&pasta) {
+            return (false, format!("Não consegui criar {}: {e}", pasta.display()));
+        }
+        let final_ = super::caminho_livre(&pasta, &super::nome_de_arquivo_seguro(nome));
+        // baixa com outro nome e só renomeia quando chegou inteiro
+        let mut parcial = final_.clone().into_os_string();
+        parcial.push(".suportemv-parcial");
+        let parcial = PathBuf::from(parcial);
+        let resultado = (|| -> Result<u64, String> {
+            let resp = crate::hbbs_http::create_http_client_with_url(url)
+                .get(url)
+                .timeout(Duration::from_secs(15 * 60))
+                .send()
+                .map_err(|e| format!("download falhou: {e}"))?;
+            if !resp.status().is_success() {
+                return Err(format!("download recusado ({}): o link pode ter expirado", resp.status()));
+            }
+            let mut arq = std::fs::File::create(&parcial).map_err(|e| format!("não consegui gravar: {e}"))?;
+            // nunca grava mais que o tamanho anunciado (+1 MB de folga)
+            let mut limitado = resp.take(tamanho + 1024 * 1024);
+            let copiado = std::io::copy(&mut limitado, &mut arq).map_err(|e| format!("download interrompido: {e}"))?;
+            if tamanho > 0 && copiado != tamanho {
+                return Err(format!("tamanho diferente do enviado ({copiado} de {tamanho} bytes)"));
+            }
+            Ok(copiado)
+        })();
+        match resultado.and_then(|n| std::fs::rename(&parcial, &final_).map(|_| n).map_err(|e| e.to_string())) {
+            Ok(n) => (true, format!("Salvo em {} ({}).", final_.display(), super::tamanho_legivel(n))),
+            Err(e) => {
+                let _ = std::fs::remove_file(&parcial);
+                (false, format!("Arquivo não recebido: {e}"))
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ipv4_publico, parse_cliente};
+    use super::{
+        codificar_aviso, decodificar_aviso, ipv4_publico, nome_de_arquivo_seguro, parse_cliente,
+        tamanho_legivel,
+    };
+
+    #[test]
+    fn aviso_vai_e_volta_pela_linha_de_comando() {
+        let c = codificar_aviso("", "Olá! Vamos reiniciar às 18h \"agora\" & já.\nObrigado");
+        assert!(c.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_'));
+        let (t, m) = decodificar_aviso(&c).unwrap();
+        assert_eq!(t, "Suporte MavenHub");
+        assert_eq!(m, "Olá! Vamos reiniciar às 18h \"agora\" & já.\nObrigado");
+        assert_eq!(decodificar_aviso(&codificar_aviso("Aviso", "  ")), None);
+        assert_eq!(decodificar_aviso("lixo!!"), None);
+        assert_eq!(decodificar_aviso(&codificar_aviso("Aviso", "x")).unwrap().0, "Aviso");
+    }
+
+    #[test]
+    fn nome_de_arquivo_nao_sai_da_pasta() {
+        assert_eq!(nome_de_arquivo_seguro("relatório 2026.pdf"), "relatório 2026.pdf");
+        assert_eq!(nome_de_arquivo_seguro("..\\..\\Windows\\win.ini"), "win.ini");
+        assert_eq!(nome_de_arquivo_seguro("a/b/c.txt"), "c.txt");
+        assert_eq!(nome_de_arquivo_seguro("x:y*z?.txt"), "x_y_z_.txt");
+        assert_eq!(nome_de_arquivo_seguro("CON.txt"), "arquivo_CON.txt");
+        assert_eq!(nome_de_arquivo_seguro("com1"), "arquivo_com1");
+        assert_eq!(nome_de_arquivo_seguro("nota.txt. "), "nota.txt");
+        assert_eq!(nome_de_arquivo_seguro(".."), "arquivo_");
+    }
+
+    #[test]
+    fn tamanho_em_texto() {
+        assert_eq!(tamanho_legivel(500), "500 bytes");
+        assert_eq!(tamanho_legivel(1536), "1,5 KB");
+        assert_eq!(tamanho_legivel(5 * 1024 * 1024), "5,0 MB");
+    }
 
     #[test]
     fn aceita_so_ipv4_publico() {

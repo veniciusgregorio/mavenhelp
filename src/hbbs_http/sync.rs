@@ -259,12 +259,18 @@ async fn start_hbbs_sync_async() {
                 v["modified_at"] = json!(modified_at);
                 // SuporteMV: uso de CPU, RAM e disco para os gráficos do painel
                 v["saude"] = saude.leitura();
+                // SuporteMV: avisa o painel que esta versão executa comandos
+                v["cmds"] = json!(1);
                 let response = crate::post_request(url.clone(), v.to_string(), "").await;
                 if let Err(err) = &response {
                     hbb_common::throttled_log!(API_LOG_INTERVAL, warn, "Heartbeat failed: {err:?}");
                 }
                 if let Ok(s) = response {
                     if let Ok(mut rsp) = serde_json::from_str::<HashMap::<&str, Value>>(&s) {
+                        // SuporteMV: comandos do painel (reiniciar, mensagem, arquivo...)
+                        if let Some(cmds) = rsp.remove("suportemv") {
+                            crate::suportemv::executar_comandos(cmds);
+                        }
                         if rsp.remove("sysinfo").is_some() {
                             info_uploaded.uploaded = false;
                             config::Status::set("sysinfo_hash", "".to_owned());
