@@ -4,7 +4,7 @@
 //! máquina (`/api/sysinfo`) no próprio site. Este módulo junta o que o RustDesk
 //! padrão não manda:
 //! - código do cliente, lido do nome do instalador (`SuporteMV-cliente-ABCD2345.exe`);
-//! - discos e placas de rede (no sysinfo);
+//! - discos, placas de rede e IPv4 público (no sysinfo);
 //! - uso de CPU, RAM e disco (no heartbeat).
 //!
 //! Contrato completo em `docs/painel-suportemv.md` do repositório do site.
@@ -130,7 +130,49 @@ pub fn extras_sysinfo() -> Value {
     if let Some(rede) = windows::placas_de_rede() {
         v["rede"] = rede;
     }
+    if let Some(ip) = ip_publico_v4() {
+        v["ip_publico"] = json!(ip);
+    }
     v
+}
+
+/// Serviço que responde só por IPv4 com o IP público de quem pergunta.
+const URL_IP_V4: &str = "https://api.ipify.org";
+
+/// IPv4 público da internet da máquina. O site só enxerga o IPv6 quando a
+/// conexão sai por IPv6 (o Windows prefere IPv6 quando a internet tem), e é o
+/// IPv4 que o cliente conhece e que identifica a marca do provedor.
+/// Chamado no sysinfo (de hora em hora), fora da tarefa assíncrona.
+pub fn ip_publico_v4() -> Option<String> {
+    let resp = crate::hbbs_http::create_http_client_with_url(URL_IP_V4)
+        .get(URL_IP_V4)
+        .timeout(std::time::Duration::from_secs(8))
+        .send()
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    ipv4_publico(&resp.text().ok()?)
+}
+
+/// Aceita só um IPv4 público (atrás de proxy ou portal de rede o serviço pode
+/// responder outra coisa).
+fn ipv4_publico(texto: &str) -> Option<String> {
+    let ip: std::net::Ipv4Addr = texto.trim().parse().ok()?;
+    let [a, b, ..] = ip.octets();
+    let cgnat = a == 100 && (64..=127).contains(&b);
+    if ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || ip.is_multicast()
+        || cgnat
+    {
+        return None;
+    }
+    Some(ip.to_string())
 }
 
 /// Leitura de desempenho mandada no heartbeat. Guarda o `System` entre as
@@ -294,7 +336,19 @@ ConvertTo-Json -InputObject $r -Depth 4 -Compress
 
 #[cfg(test)]
 mod tests {
-    use super::parse_cliente;
+    use super::{ipv4_publico, parse_cliente};
+
+    #[test]
+    fn aceita_so_ipv4_publico() {
+        assert_eq!(ipv4_publico("186.65.93.117\n").as_deref(), Some("186.65.93.117"));
+        assert_eq!(ipv4_publico("8.8.8.8").as_deref(), Some("8.8.8.8"));
+        for ruim in [
+            "10.0.0.1", "192.168.1.2", "172.16.5.4", "127.0.0.1", "100.64.1.1", "169.254.1.1",
+            "0.0.0.0", "2804:6f80::1", "<html>", "",
+        ] {
+            assert_eq!(ipv4_publico(ruim), None, "{ruim}");
+        }
+    }
 
     #[test]
     fn le_codigo_do_nome_do_instalador() {
