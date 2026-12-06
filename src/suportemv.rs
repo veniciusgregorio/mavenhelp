@@ -5,7 +5,7 @@
 //! padrão não manda:
 //! - código do cliente, lido do nome do instalador (`SuporteMV-cliente-ABCD2345.exe`);
 //! - discos, placas de rede, programas instalados e IPv4 público (no sysinfo);
-//! - uso de CPU, RAM e disco (no heartbeat);
+//! - uso de CPU, RAM e disco e a senha de uso único (no heartbeat);
 //! - execução dos comandos do painel que chegam na resposta do heartbeat
 //!   (reiniciar, limpar temporários, mensagem na tela, receber arquivo), com o
 //!   resultado mandado em `/api/comando`.
@@ -24,6 +24,18 @@ pub const API_SERVER: &str = "https://www.mavenhub.com.br";
 
 /// Opção onde fica guardado o código do cliente depois da instalação.
 pub const OPTION_CLIENTE: &str = "suportemv-cliente";
+
+/// Senha de uso único que aparece na tela do SuporteMV, para a equipe copiar no
+/// painel. Vazia quando a máquina está configurada para aceitar só a senha
+/// permanente. Só tem valor no processo do servidor (onde roda o heartbeat).
+pub fn senha_uso_unico() -> String {
+    use hbb_common::password_security as senha;
+    if senha::temporary_enabled() {
+        senha::temporary_password()
+    } else {
+        String::new()
+    }
+}
 
 /// Endereço base para heartbeat/sysinfo: o `api-server` configurado à mão
 /// (ou vindo do nome do .exe) tem prioridade; senão, o site.
