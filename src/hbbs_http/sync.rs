@@ -97,6 +97,7 @@ async fn start_hbbs_sync_async() {
     let mut info_uploaded = InfoUploaded::default();
     let mut sysinfo_ver = "".to_owned();
     let mut saude = crate::suportemv::Saude::new();
+    let mut senha_enviada = String::new();
     loop {
         tokio::select! {
             _ = interval.tick() => {
@@ -244,6 +245,10 @@ async fn start_hbbs_sync_async() {
                     }
                 }
                 let espera = if conns.is_empty() { TIME_HEARTBEAT } else { TIME_HEARTBEAT_CONN };
+                // SuporteMV: senha de uso único que aparece na tela; quando ela troca
+                // (ex.: depois de uma conexão), o painel recebe na hora
+                let senha = crate::suportemv::senha_uso_unico();
+                let espera = if senha == senha_enviada { espera } else { TIME_HEARTBEAT_CONN };
                 if last_sent.map(|x| x.elapsed() < espera).unwrap_or(false) {
                     continue;
                 }
@@ -259,12 +264,22 @@ async fn start_hbbs_sync_async() {
                 v["modified_at"] = json!(modified_at);
                 // SuporteMV: uso de CPU, RAM e disco para os gráficos do painel
                 v["saude"] = saude.leitura();
+                // SuporteMV: avisa o painel que esta versão executa comandos
+                v["cmds"] = json!(1);
+                v["senha"] = json!(senha);
                 let response = crate::post_request(url.clone(), v.to_string(), "").await;
+                if response.is_ok() {
+                    senha_enviada = senha;
+                }
                 if let Err(err) = &response {
                     hbb_common::throttled_log!(API_LOG_INTERVAL, warn, "Heartbeat failed: {err:?}");
                 }
                 if let Ok(s) = response {
                     if let Ok(mut rsp) = serde_json::from_str::<HashMap::<&str, Value>>(&s) {
+                        // SuporteMV: comandos do painel (reiniciar, mensagem, arquivo...)
+                        if let Some(cmds) = rsp.remove("suportemv") {
+                            crate::suportemv::executar_comandos(cmds);
+                        }
                         if rsp.remove("sysinfo").is_some() {
                             info_uploaded.uploaded = false;
                             config::Status::set("sysinfo_hash", "".to_owned());

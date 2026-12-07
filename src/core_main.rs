@@ -155,6 +155,11 @@ pub fn core_main() -> Option<CoreMainAction> {
         } else if args[0] == "--build-date" {
             println!("{}", crate::BUILD_DATE);
             return None;
+        } else if args[0] == crate::suportemv::ARG_AVISO {
+            // SuporteMV: mensagem do painel na tela de quem está logado
+            #[cfg(windows)]
+            crate::suportemv::mostrar_aviso(&args[1..]);
+            return None;
         }
     }
     #[cfg(windows)]
