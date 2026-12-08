@@ -280,6 +280,10 @@ async fn start_hbbs_sync_async() {
                         if let Some(cmds) = rsp.remove("suportemv") {
                             crate::suportemv::executar_comandos(cmds);
                         }
+                        // SuporteMV: contador de impressões ligado/desligado no cliente
+                        if let Some(v) = rsp.remove("impressao") {
+                            crate::suportemv::definir_impressao(v.as_bool().unwrap_or(false));
+                        }
                         if rsp.remove("sysinfo").is_some() {
                             info_uploaded.uploaded = false;
                             config::Status::set("sysinfo_hash", "".to_owned());
