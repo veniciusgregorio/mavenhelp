@@ -8,7 +8,9 @@
 //! - uso de CPU, RAM e disco e a senha de uso único (no heartbeat);
 //! - execução dos comandos do painel que chegam na resposta do heartbeat
 //!   (reiniciar, limpar temporários, mensagem na tela, receber arquivo), com o
-//!   resultado mandado em `/api/comando`.
+//!   resultado mandado em `/api/comando`;
+//! - contador de páginas das impressoras USB (log de impressão do Windows), só
+//!   quando o painel liga para o cliente, mandado em `/api/impressoes`.
 //!
 //! Contrato completo em `docs/painel-suportemv.md` do repositório do site.
 
@@ -258,6 +260,151 @@ fn executar(c: &Comando) -> (bool, String) {
         let _ = texto;
         (false, format!("O comando \"{}\" só funciona no Windows por enquanto.", c.tipo))
     }
+}
+
+/// Opção ligada ("Y") quando o cliente tem o contador de impressões ativo no
+/// painel. Vem na resposta do heartbeat (`"impressao": true|false`).
+pub const OPTION_IMPRESSAO: &str = "suportemv-impressao";
+/// Último `EventRecordID` do log de impressão já enviado. Vazio = ainda não
+/// marcou a posição (a primeira leitura só marca, não manda o passado).
+pub const OPTION_IMPRESSAO_ULTIMO: &str = "suportemv-impressao-ultimo";
+/// Intervalo entre as leituras do log de impressão.
+#[cfg(windows)]
+const INTERVALO_IMPRESSAO: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+/// Trabalhos por leitura (o site aceita até 500 por envio).
+#[cfg(windows)]
+const LOTE_IMPRESSAO: usize = 500;
+
+#[cfg(windows)]
+static COLETOR_IMPRESSAO: std::sync::Once = std::sync::Once::new();
+
+fn impressao_ligada() -> bool {
+    Config::get_option(OPTION_IMPRESSAO) == "Y"
+}
+
+/// Chamado a cada heartbeat com o valor de `impressao` que o painel mandou.
+/// Ao ligar, a contagem começa daquele momento (impressões de antes não contam).
+pub fn definir_impressao(ativo: bool) {
+    if ativo != impressao_ligada() {
+        hbb_common::log::info!("SuporteMV: contador de impressões {}", if ativo { "ligado" } else { "desligado" });
+        Config::set_option(OPTION_IMPRESSAO.to_owned(), if ativo { "Y" } else { "" }.to_owned());
+        if ativo {
+            Config::set_option(OPTION_IMPRESSAO_ULTIMO.to_owned(), String::new());
+        }
+    }
+    #[cfg(windows)]
+    if ativo {
+        COLETOR_IMPRESSAO.call_once(|| {
+            std::thread::spawn(coletar_impressoes);
+        });
+    }
+}
+
+/// Fica de olho no log de impressão enquanto o contador estiver ligado.
+#[cfg(windows)]
+fn coletar_impressoes() {
+    windows::ligar_log_impressao();
+    loop {
+        if impressao_ligada() {
+            // lê em lotes até esvaziar (ou até falhar o envio)
+            for _ in 0..20 {
+                if !coletar_lote() {
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(INTERVALO_IMPRESSAO);
+    }
+}
+
+/// Lê um lote do log e manda. Devolve `true` se o lote veio cheio e foi
+/// enviado (vale ler de novo na hora).
+#[cfg(windows)]
+fn coletar_lote() -> bool {
+    let ultimo = Config::get_option(OPTION_IMPRESSAO_ULTIMO).trim().parse::<i64>().ok();
+    let Some(lido) = windows::ler_log_impressao(ultimo.unwrap_or(-1), LOTE_IMPRESSAO) else {
+        return false;
+    };
+    let Some(proximo) = lido.get("proximo").and_then(|v| v.as_i64()) else {
+        return false;
+    };
+    let guardar = |n: i64| Config::set_option(OPTION_IMPRESSAO_ULTIMO.to_owned(), n.to_string());
+    if ultimo.is_none() {
+        // primeira vez: só marca onde o log está
+        guardar(proximo);
+        return false;
+    }
+    let lidos = lido.get("lidos").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    let usb = trabalhos_usb(lido.get("trabalhos").unwrap_or(&Value::Null));
+    if !usb.is_empty() {
+        match enviar_impressoes(usb) {
+            Some(desativado) => {
+                if desativado {
+                    definir_impressao(false);
+                }
+            }
+            None => return false, // tenta de novo na próxima volta, da mesma posição
+        }
+    }
+    guardar(proximo);
+    lidos >= LOTE_IMPRESSAO
+}
+
+/// Fica só com o que saiu por porta USB (`USB001`, `DOT4_001`...) e no formato
+/// do painel. Impressora de rede, PDF e afins não entram.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn trabalhos_usb(trabalhos: &Value) -> Vec<Value> {
+    let Value::Array(itens) = trabalhos else {
+        return Vec::new();
+    };
+    itens
+        .iter()
+        .filter_map(|t| {
+            let porta = t.get("porta")?.as_str()?.trim();
+            let p = porta.to_ascii_uppercase();
+            if !(p.starts_with("USB") || p.starts_with("DOT4")) {
+                return None;
+            }
+            let impressora = t.get("impressora")?.as_str()?.trim();
+            if impressora.is_empty() {
+                return None;
+            }
+            let usuario = t.get("usuario").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+            Some(json!({
+                "registro": t.get("registro")?.as_i64().filter(|n| *n > 0)?,
+                "quando": t.get("quando")?.as_str()?,
+                "impressora": impressora.chars().take(200).collect::<String>(),
+                "porta": porta.chars().take(60).collect::<String>(),
+                "paginas": t.get("paginas").and_then(|v| v.as_i64()).unwrap_or(0).clamp(0, 100_000),
+                "usuario": usuario.map(|u| u.chars().take(120).collect::<String>()),
+            }))
+        })
+        .collect()
+}
+
+/// Manda as impressões ao painel. `Some(desativado)` se o painel aceitou;
+/// `None` se não deu para mandar.
+#[cfg(windows)]
+fn enviar_impressoes(trabalhos: Vec<Value>) -> Option<bool> {
+    let url = format!("{}/api/impressoes", api_server());
+    let corpo = json!({ "id": Config::get_id(), "uuid": uuid_maquina(), "trabalhos": trabalhos }).to_string();
+    let resp = crate::hbbs_http::create_http_client_with_url(&url)
+        .post(&url)
+        .header("Content-Type", "application/json")
+        .body(corpo)
+        .timeout(std::time::Duration::from_secs(30))
+        .send()
+        .ok()?;
+    if !resp.status().is_success() {
+        hbb_common::log::warn!("SuporteMV: envio de impressões respondeu {}", resp.status());
+        return None;
+    }
+    let v: Value = serde_json::from_str(&resp.text().ok()?).ok()?;
+    if v.get("ok").and_then(|o| o.as_bool()) != Some(true) {
+        hbb_common::log::warn!("SuporteMV: painel recusou as impressões");
+        return None;
+    }
+    Some(v.get("desativado").and_then(|d| d.as_bool()).unwrap_or(false))
 }
 
 fn uuid_maquina() -> String {
@@ -603,6 +750,81 @@ ConvertTo-Json -InputObject $r -Depth 3 -Compress
         format!("{raiz}\\System32\\{exe}")
     }
 
+    const LOG_IMPRESSAO: &str = "Microsoft-Windows-PrintService/Operational";
+
+    /// O log de impressão vem desligado no Windows: liga (precisa de admin; o
+    /// serviço do SuporteMV roda como SYSTEM).
+    pub fn ligar_log_impressao() {
+        let st = Command::new(system32("wevtutil.exe"))
+            .args(["sl", LOG_IMPRESSAO, "/e:true"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+        if !matches!(st, Ok(s) if s.success()) {
+            log::warn!("SuporteMV: não consegui ligar o log de impressão: {st:?}");
+        }
+    }
+
+    // Evento 307 = "documento impresso": o spooler só grava quando o trabalho
+    // termina bem (cancelado ou com erro não gera 307). Propriedades:
+    // [0] trabalho, [1] documento (não lemos), [2] usuário, [3] computador,
+    // [4] impressora, [5] porta, [6] bytes, [7] páginas.
+    // __ULTIMO__ < 0: só devolve onde o log está (primeira leitura).
+    // Log limpo (maior registro < último): volta a ler do começo.
+    const SCRIPT_IMPRESSOES: &str = r#"
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+$ErrorActionPreference = 'SilentlyContinue'
+$ProgressPreference = 'SilentlyContinue'
+$log = 'Microsoft-Windows-PrintService/Operational'
+$ultimo = [long]__ULTIMO__
+$lote = [int]__LOTE__
+$inv = [Globalization.CultureInfo]::InvariantCulture
+$recente = Get-WinEvent -LogName $log -MaxEvents 1
+$maior = $(if ($recente) { [long]$recente.RecordId } else { [long]0 })
+if ($ultimo -lt 0) {
+  ConvertTo-Json -Compress -InputObject ([ordered]@{ proximo = $maior; lidos = 0; trabalhos = @() })
+  exit
+}
+if ($maior -lt $ultimo) { $ultimo = 0 }
+$ev = @(Get-WinEvent -LogName $log -FilterXPath "*[System[(EventID=307) and (EventRecordID>$ultimo)]]" -Oldest -MaxEvents $lote)
+$t = @(foreach ($e in $ev) {
+  $p = $e.Properties
+  [ordered]@{
+    registro = [long]$e.RecordId
+    quando = $e.TimeCreated.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", $inv)
+    usuario = [string]$p[2].Value
+    impressora = [string]$p[4].Value
+    porta = [string]$p[5].Value
+    paginas = [long]$p[7].Value
+  }
+})
+$proximo = $maior
+if ($ev.Count -gt 0) {
+  $fim = [long]$ev[-1].RecordId
+  if ($ev.Count -ge $lote -or $fim -gt $proximo) { $proximo = $fim }
+}
+ConvertTo-Json -Compress -Depth 3 -InputObject ([ordered]@{ proximo = $proximo; lidos = $ev.Count; trabalhos = $t })
+"#;
+
+    /// Lê os trabalhos impressos depois do registro `ultimo` (até `lote`).
+    /// Devolve `{proximo, lidos, trabalhos}`; `proximo` é a nova posição.
+    pub fn ler_log_impressao(ultimo: i64, lote: usize) -> Option<Value> {
+        let script = SCRIPT_IMPRESSOES
+            .replace("__ULTIMO__", &ultimo.to_string())
+            .replace("__LOTE__", &lote.to_string());
+        let saida = rodar(&script)?;
+        match serde_json::from_str::<Value>(saida.trim().trim_start_matches('\u{feff}')) {
+            Ok(v @ Value::Object(_)) => Some(v),
+            Ok(_) => None,
+            Err(e) => {
+                log::warn!("SuporteMV: log de impressão em formato inesperado: {e}");
+                None
+            }
+        }
+    }
+
     /// Reinicia em 60 s com o aviso do próprio Windows na tela.
     pub fn reiniciar() -> (bool, String) {
         let st = Command::new(system32("shutdown.exe"))
@@ -789,8 +1011,29 @@ ConvertTo-Json -InputObject $r -Depth 3 -Compress
 mod tests {
     use super::{
         codificar_aviso, decodificar_aviso, ipv4_publico, nome_de_arquivo_seguro, parse_cliente,
-        tamanho_legivel,
+        tamanho_legivel, trabalhos_usb,
     };
+    use serde_json::json;
+
+    #[test]
+    fn so_conta_impressora_usb() {
+        let lidos = json!([
+            { "registro": 10, "quando": "2026-12-08T14:03:11Z", "impressora": "HP LaserJet M1132", "porta": "USB001", "paginas": 3, "usuario": "maria" },
+            { "registro": 11, "quando": "2026-12-08T14:05:00Z", "impressora": "Brother Rede", "porta": "192.168.0.50", "paginas": 5, "usuario": "joao" },
+            { "registro": 12, "quando": "2026-12-08T14:06:00Z", "impressora": "Microsoft Print to PDF", "porta": "PORTPROMPT:", "paginas": 2, "usuario": "joao" },
+            { "registro": 13, "quando": "2026-12-08T14:07:00Z", "impressora": " Epson L3150 ", "porta": "dot4_001", "paginas": 12, "usuario": "" },
+            { "registro": 0, "quando": "2026-12-08T14:08:00Z", "impressora": "HP", "porta": "USB002", "paginas": 1 },
+            { "registro": 14, "quando": "2026-12-08T14:09:00Z", "impressora": "", "porta": "USB002", "paginas": 1 },
+            { "registro": 15, "quando": "2026-12-08T14:10:00Z", "impressora": "HP", "porta": "USB003", "paginas": -4, "usuario": "ana" }
+        ]);
+        let usb = trabalhos_usb(&lidos);
+        assert_eq!(usb.len(), 3);
+        assert_eq!(usb[0], json!({ "registro": 10, "quando": "2026-12-08T14:03:11Z", "impressora": "HP LaserJet M1132", "porta": "USB001", "paginas": 3, "usuario": "maria" }));
+        assert_eq!(usb[1]["impressora"], "Epson L3150");
+        assert_eq!(usb[1]["usuario"], serde_json::Value::Null);
+        assert_eq!(usb[2]["paginas"], 0);
+        assert!(trabalhos_usb(&json!(null)).is_empty());
+    }
 
     #[test]
     fn aviso_vai_e_volta_pela_linha_de_comando() {
